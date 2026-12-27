@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web Call</title>
+<style>
+  :root { color-scheme: light dark; --bg:#e8f1ee; --ink:#10302a; --go:#0b7a5b; --stop:#b3362d; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0f2621; --ink:#e3f2ec; } }
+  body { margin:0; padding:32px 20px; background:var(--bg); color:var(--ink); font:18px system-ui, sans-serif; text-align:center; }
+  main { max-width:340px; margin:auto; }
+  #mine { font-size:40px; font-weight:700; overflow-wrap:anywhere; margin:4px 0 32px; }
+  input, button { box-sizing:border-box; width:100%; padding:16px; margin:6px 0; font:inherit; border-radius:12px; }
+  input { border:2px solid var(--go); background:transparent; color:inherit; text-align:center; font-size:28px; }
+  button { border:0; background:var(--go); color:#fff; font-weight:600; }
+  button.stop { background:var(--stop); }
+  [hidden] { display:none; }
+</style>
+</head>
+<body>
+<main>
+  <div id="login">
+    <input id="name" maxlength="16" autocapitalize="none" placeholder="Choose a username">
+    <input id="token" type="password" autocomplete="off" placeholder="GitHub token (once)">
+    <button id="join">Go online</button>
+  </div>
+  <div id="phone" hidden>
+  <p>You are</p>
+  <div id="mine"></div>
+  <input id="friend" maxlength="16" autocapitalize="none" placeholder="Friend's username">
+  <button id="call">Call</button>
+  <button id="answer" hidden>Answer</button>
+  <button id="end" class="stop" hidden>Hang up</button>
+  </div>
+  <p id="status" role="status">Pick a username to start</p>
+  <audio id="voice" autoplay></audio>
+</main>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const PREFIX = "webcall-demo-";   // change this to make your site's numbers unique
+const clean = id => $(id).value.trim().toLowerCase();
+const valid = text => /^[a-z0-9]{3,16}$/.test(text);
+let peer = null, username = "";
+let call = null, mic = null;
+
+const say = text => $("status").textContent = text;
+const getMic = () => navigator.mediaDevices.getUserMedia({ audio: true });
+
+function show(state) {            // "idle", "ringing" or "busy"
+  $("call").hidden = state !== "idle";
+  $("answer").hidden = state !== "ringing";
+  $("end").hidden = state === "idle";
+}
+
+function reset(message) {
+  const old = call;
+  call = null;
+  if (old) old.close();
+  if (mic) mic.getTracks().forEach(t => t.stop());
+  mic = null;
+  $("voice").srcObject = null;
+  show("idle");
+  say(message);
+}
+
+function watch(c) {
+  c.on("stream", stream => { $("voice").srcObject = stream; say("In call"); });
+  c.on("close", () => { if (call === c) reset("Call ended"); });
+}
+
+function goOnline() {
+  username = clean("name");
+  if (!valid(username)) return say("Use 3 to 16 letters or numbers");
+  $("join").disabled = true;
+  say("Connecting…");
+  peer = new Peer(PREFIX + username);
+
+  peer.on("open", () => {
+    const token = $("token").value.trim() || read("token");
+    try {
+      localStorage.setItem("username", username);
+      if (token) localStorage.setItem("token", token);
+    } catch {}
+    if (token) saveName(username, token).catch(() => say("Online, but GitHub didn't save the name. Check the token."));
+    $("mine").textContent = username;
+    $("login").hidden = true;
+    $("phone").hidden = false;
+    say("Ready");
+  });
+
+  peer.on("call", incoming => {   // someone is calling us
+    if (call) return incoming.close();
+    call = incoming;
+    watch(call);
+    show("ringing");
+    say(call.peer.replace(PREFIX, "") + " is calling");
+  });
+
+  peer.on("error", err => {
+    if (err.type === "peer-unavailable") return reset("That user isn't online");
+    if (err.type === "unavailable-id") {
+      peer.destroy();
+      $("join").disabled = false;
+      return say("That username is in use. Try another.");
+    }
+    $("join").disabled = false;
+    reset("Error: " + err.type + ". Reload the page.");
+  });
+}
+
+// username.txt in this site's repository (works on YOURNAME.github.io/REPO/)
+const FILE = "https://api.github.com/repos/" + location.hostname.split(".")[0] +
+             "/" + location.pathname.split("/")[1] + "/contents/username.txt";
+const read = key => { try { return localStorage.getItem(key) || ""; } catch { return ""; } };
+
+async function loadName() {
+  try {
+    const res = await fetch(FILE, { cache: "no-store" });
+    if (res.ok) $("name").value = atob((await res.json()).content).trim();
+  } catch {}
+}
+
+async function saveName(name, token) {
+  const headers = { Authorization: "Bearer " + token };
+  const res = await fetch(FILE, { headers, cache: "no-store" });
+  if (!res.ok && res.status !== 404) throw new Error(res.status);
+  const old = res.ok ? await res.json() : null;
+  if (old && atob(old.content).trim() === name) return;
+  const put = await fetch(FILE, {
+    method: "PUT", headers,
+    body: JSON.stringify({ message: "Save username", content: btoa(name), sha: old?.sha })
+  });
+  if (!put.ok) throw new Error(put.status);
+}
+
+$("join").onclick = goOnline;
+$("name").value = read("username");
+loadName();
+
+$("call").onclick = async () => {
+  const friend = clean("friend");
+  if (!valid(friend) || friend === username) return say("Enter your friend's username");
+  show("busy");
+  try { mic = await getMic(); } catch { return reset("Allow microphone access, then try again"); }
+  say("Calling…");
+  call = peer.call(PREFIX + friend, mic);
+  watch(call);
+};
+
+$("answer").onclick = async () => {
+  show("busy");
+  try { mic = await getMic(); } catch { return reset("Allow microphone access, then try again"); }
+  if (!call) return reset("Call ended");
+  call.answer(mic);
+  say("Connecting…");
+};
+
+$("end").onclick = () => reset("Call ended");
+</script>
+</body>
+</html>
